@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建「翻页时钟」-> build/,渲染翻页过程自检图,并安装到 /Applications
+# 构建「翻页时钟」-> build/(Apple 芯片 + Intel 通用版),渲染翻页过程自检图,并安装到 /Applications
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -10,8 +10,12 @@ APP="build/$NAME.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/frames
 
-swiftc -O -target "$(uname -m)-apple-macos13.0" \
-  -o "$APP/Contents/MacOS/$BIN" FlipClockView.swift main.swift
+for ARCH in arm64 x86_64; do
+  swiftc -O -target "$ARCH-apple-macos13.0" \
+    -o "build/$BIN-$ARCH" FlipClockView.swift main.swift
+done
+lipo -create -output "$APP/Contents/MacOS/$BIN" "build/$BIN-arm64" "build/$BIN-x86_64"
+rm "build/$BIN-arm64" "build/$BIN-x86_64"
 cp Info.plist "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
 
