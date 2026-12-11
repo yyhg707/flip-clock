@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>翻页时钟</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<meta name="theme-color" content="#080808">
+<style>
+  html, body { margin: 0; height: 100%; background: #080808; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  #clock { display: block; width: 100%; height: 100%; }
+  #bar {
+    position: fixed; right: 16px; bottom: 16px; display: flex; gap: 8px;
+    transition: opacity .4s; font: 13px "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  #bar button {
+    background: #1b1b1b; color: #bbb; border: 1px solid #2a2a2a; border-radius: 8px;
+    padding: 6px 12px; font: inherit; cursor: pointer;
+  }
+  #bar button:hover { background: #262626; color: #eee; }
+  body.idle #bar { opacity: 0; pointer-events: none; }
+  body.idle { cursor: none; }
+  #toast {
+    position: fixed; left: 50%; top: 24px; transform: translateX(-50%);
+    background: #222; color: #ddd; padding: 8px 14px; border-radius: 8px;
+    font: 13px "PingFang SC", "Microsoft YaHei", sans-serif; opacity: 0; transition: opacity .3s;
+    pointer-events: none;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="clock"></canvas></div>
+<div id="bar">
+  <button id="btnInstall" title="装好后从桌面 / 开始菜单 / 任务栏一键打开" hidden>安装到电脑</button>
+  <button id="btnFull" title="快捷键 F,或双击时钟">全屏</button>
+  <button id="btnPip" title="快捷键 P,仅 Chrome / Edge">悬浮小窗</button>
+  <button id="btnSec" title="快捷键 S">隐藏秒</button>
+</div>
+<div id="toast"></div>
+<script>
+"use strict";
+// Fliqlo 风格翻页时钟:黑底圆角卡片 + 上下两片翻页动画,时间固定取北京时间。
+
+const TZ = "Asia/Shanghai";
+const BG = "#080808", CARD = "#1b1b1b", DIGIT = "#e0e0e0", DATE = "#6b6b6b";
+const FLIP_DURATION = 0.42;
+const FONT = '"Helvetica Neue", Helvetica, "Segoe UI", Arial, sans-serif';
+
+const timeFmt = new Intl.DateTimeFormat("en-GB", {
+  timeZone: TZ, hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+const dateFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: TZ, month: "numeric", day: "numeric", weekday: "long",
+});
+
+const canvas = document.getElementById("clock");
+const stage = document.getElementById("stage");
+let showsSeconds = localStorage.getItem("flipclock.seconds") !== "off";
+let slots = [];
+let dirty = true;
+let pipWin = null;
+
+function currentValues() {
+  const p = Object.fromEntries(timeFmt.formatToParts(new Date()).map(x => [x.type, x.value]));
+  return showsSeconds ? [p.hour, p.minute, p.second] : [p.hour, p.minute];
+}
+
+function dateLabel() {
+  const p = Object.fromEntries(dateFmt.formatToParts(new Date()).map(x => [x.type, x.value]));
+  return `${p.month}月${p.day}日 ${p.weekday}   北京时间`;
+}
+
+// ---- 计时 ----
+
+function tick(dt) {
+  const values = currentValues();
+  if (slots.length !== values.length) {
+    slots = values.map(v => ({ current: v, previous: v, progress: 1 }));
+    dirty = true;
+  } else {
+    values.forEach((v, i) => {
+      if (v !== slots[i].current) {
+        slots[i] = { current: v, previous: slots[i].current, progress: 0 };
+        dirty = true;
+      }
+    });
+  }
+  for (const s of slots) {
+    if (s.progress < 1) {
+      s.progress = Math.min(1, s.progress + dt / FLIP_DURATION);
+      dirty = true;
+    }
+  }
+}
+
+// 画布可能被搬进悬浮小窗,动画循环要跟着画布所在的窗口走,否则主标签页切到后台时会停
+let loopId = 0;
+function startLoop() {
+  const id = ++loopId;
+  const win = canvas.ownerDocument.defaultView;
+  let last = performance.now();
+  const frame = now => {
+    if (id !== loopId) return;
+    tick(Math.max(0, Math.min(0.25, (now - last) / 1000)));
+    last = now;
+    if (fitCanvas(win) || dirty) { draw(); dirty = false; }
+    win.requestAnimationFrame(frame);
+  };
+  win.requestAnimationFrame(frame);
+}
+
+function fitCanvas(win) {
+  const dpr = win.devicePixelRatio || 1;
+  const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width === w && canvas.height === h) return false;
+  canvas.width = w;
+  canvas.height = h;
+  return true;
+}
+
+// ---- 绘制 ----
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function draw() {
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+  if (!slots.length) return;
+
+  const aspect = 1.16;     // 卡片宽/高
+  const gapR = 0.085;      // 卡片间距(按卡片高度计)
+  const secScale = 0.5;    // 秒卡片相对大小
+  let ratio = aspect * 2 + gapR;
+  if (slots.length > 2) ratio += gapR + aspect * secScale;
+
+  const cardH = Math.min(H * 0.62, W * 0.92 / ratio);
+  const cardW = cardH * aspect;
+  const gap = cardH * gapR;
+  let x = (W - cardH * ratio) / 2;
+  const top = (H - cardH) / 2 - H * 0.035;
+
+  slots.forEach((slot, i) => {
+    const w = i < 2 ? cardW : cardW * secScale;
+    const h = i < 2 ? cardH : cardH * secScale;
+    drawCard(ctx, { x, y: top + cardH - h, w, h }, slot);   // 秒卡片底边对齐
+    x += w + gap;
+  });
+
+  ctx.fillStyle = DATE;
+  ctx.font = `400 ${Math.max(10, cardH * 0.095)}px "PingFang SC", "Microsoft YaHei", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(dateLabel(), W / 2, top + cardH + cardH * 0.11);
+}
+
+function drawCard(ctx, r, slot) {
+  const radius = r.h * 0.085;
+  const midY = r.y + r.h / 2;
+  const upper = { x: r.x, y: r.y, w: r.w, h: r.h / 2 };
+  const lower = { x: r.x, y: midY, w: r.w, h: r.h / 2 };
+  ctx.fillStyle = CARD;
+  roundRect(ctx, r.x, r.y, r.w, r.h, radius);
+  ctx.fill();
+
+  const fs = fontSize(ctx, r);
+  if (slot.progress >= 1) {
+    drawHalf(ctx, slot.current, r, upper, radius, fs);
+    drawHalf(ctx, slot.current, r, lower, radius, fs);
+  } else {
+    drawHalf(ctx, slot.current, r, upper, radius, fs);    // 新数字的上半(被落下的旧卡片遮住)
+    drawHalf(ctx, slot.previous, r, lower, radius, fs);   // 旧数字的下半(等新卡片盖上)
+    if (slot.progress < 0.5) {
+      const s = 1 - slot.progress * 2;
+      drawFlap(ctx, slot.previous, r, upper, radius, fs, s, (1 - s) * 0.5);
+    } else {
+      const s = (slot.progress - 0.5) * 2;
+      drawFlap(ctx, slot.current, r, lower, radius, fs, s, (1 - s) * 0.5);
+    }
+  }
+
+  const lineH = Math.max(1, r.h * 0.012);
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(r.x, midY - lineH / 2, r.w, lineH);
+}
+
+function clipTo(ctx, card, clip, radius) {
+  roundRect(ctx, card.x, card.y, card.w, card.h, radius);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.rect(clip.x, clip.y, clip.w, clip.h);
+  ctx.clip();
+}
+
+function drawHalf(ctx, text, card, clip, radius, fs) {
+  ctx.save();
+  clipTo(ctx, card, clip, radius);
+  drawText(ctx, text, card, fs);
+  ctx.restore();
+}
+
+// 翻动中的那一片:内容沿中缝做纵向压缩,外加随角度加深的阴影
+function drawFlap(ctx, text, card, clip, radius, fs, scale, shade) {
+  const midY = card.y + card.h / 2;
+  ctx.save();
+  clipTo(ctx, card, clip, radius);
+  ctx.translate(0, midY);
+  ctx.scale(1, Math.max(0.0001, scale));
+  ctx.translate(0, -midY);
+  ctx.fillStyle = CARD;
+  roundRect(ctx, card.x, card.y, card.w, card.h, radius);
+  ctx.fill();
+  drawText(ctx, text, card, fs);
+  ctx.fillStyle = `rgba(0,0,0,${shade})`;
+  ctx.fillRect(clip.x, clip.y, clip.w, clip.h);
+  ctx.restore();
+}
+
+function drawText(ctx, text, card, fs) {
+  ctx.font = `500 ${fs}px ${FONT}`;
+  ctx.fillStyle = DIGIT;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  const capH = ctx.measureText("0").actualBoundingBoxAscent;
+  ctx.fillText(text, card.x + card.w / 2, card.y + card.h / 2 + capH / 2);
+}
+
+function fontSize(ctx, card) {
+  let fs = card.h * 0.8;
+  ctx.font = `500 ${fs}px ${FONT}`;
+  const w = ctx.measureText("00").width, maxW = card.w * 0.84;
+  if (w > maxW) fs *= maxW / w;
+  return fs;
+}
+
+// ---- 交互 ----
+
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove("show"), 3000);
+}
+
+function toggleSeconds() {
+  showsSeconds = !showsSeconds;
+  localStorage.setItem("flipclock.seconds", showsSeconds ? "on" : "off");
+  document.getElementById("btnSec").textContent = showsSeconds ? "隐藏秒" : "显示秒";
+  slots = [];
+}
+
+let wakeLock = null;
+async function toggleFull() {
+  if (pipWin) { pipWin.close(); return; }
+  if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+  await document.documentElement.requestFullscreen();
+  // 全屏看钟时别让屏幕自己熄灭;浏览器不支持就算了
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+}
+document.addEventListener("fullscreenchange", () => {
+  document.getElementById("btnFull").textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+  if (!document.fullscreenElement && wakeLock) { wakeLock.release(); wakeLock = null; }
+});
+
+// 文档画中画:一个始终浮在最上层的小窗口,只有 Chrome / Edge 116+ 支持
+async function togglePip() {
+  if (pipWin) { pipWin.close(); return; }
+  if (!("documentPictureInPicture" in window)) {
+    toast("悬浮小窗需要用 Chrome 或 Edge 打开");
+    return;
+  }
+  if (document.fullscreenElement) await document.exitFullscreen();
+  pipWin = await documentPictureInPicture.requestWindow({ width: 420, height: 190 });
+  const style = pipWin.document.createElement("style");
+  style.textContent = "html,body{margin:0;height:100%;background:#080808;overflow:hidden}" +
+                      "canvas{display:block;width:100%;height:100%}";
+  pipWin.document.head.append(style);
+  pipWin.document.title = "翻页时钟";
+  pipWin.document.body.append(canvas);
+  bindKeys(pipWin);
+  pipWin.document.addEventListener("dblclick", () => pipWin && pipWin.close());
+  pipWin.addEventListener("pagehide", () => {
+    pipWin = null;
+    stage.append(canvas);
+    document.getElementById("btnPip").textContent = "悬浮小窗";
+    startLoop();
+  });
+  document.getElementById("btnPip").textContent = "收回小窗";
+  startLoop();
+}
+
+function bindKeys(win) {
+  win.addEventListener("keydown", e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "f") toggleFull();
+    else if (k === "p") togglePip();
+    else if (k === "s") toggleSeconds();
+  });
+}
+
+let idleTimer;
+function wake() {
+  document.body.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.add("idle"), 2500);
+}
+
+// 自检用:?freeze=0.62&from=88&to=11 冻结在翻页的某个进度,方便截图核对动画
+function debugFreeze(params) {
+  const p = parseFloat(params.get("freeze"));
+  const from = params.get("from") || "09", to = params.get("to") || "10";
+  const prev = [from, "59", "58"], cur = [to, "00", "59"];
+  slots = cur.map((c, i) => ({ current: c, previous: prev[i], progress: p }));
+  document.getElementById("bar").remove();
+  const render = () => { fitCanvas(window); draw(); };
+  render();
+  addEventListener("resize", render);
+}
+
+const params = new URLSearchParams(location.search);
+if (params.has("freeze")) {
+  debugFreeze(params);
+} else {
+  document.getElementById("btnFull").onclick = toggleFull;
+  document.getElementById("btnPip").onclick = togglePip;
+  document.getElementById("btnSec").onclick = toggleSeconds;
+  document.getElementById("btnSec").textContent = showsSeconds ? "隐藏秒" : "显示秒";
+  canvas.addEventListener("dblclick", () => { if (!pipWin) toggleFull(); });
+  bindKeys(window);
+  addEventListener("mousemove", wake);
+  wake();
+  startLoop();
+  setupInstall();
+}
+
+// 装成独立应用:Edge / Chrome 满足条件时会发 beforeinstallprompt,这时才露出「安装到电脑」按钮
+function setupInstall() {
+  if (!location.protocol.startsWith("http")) return;   // file:// 打开时既不能安装,也不能离线缓存
+  if (navigator.serviceWorker) navigator.serviceWorker.register("sw.js");
+  const btn = document.getElementById("btnInstall");
+  let prompt = null;
+  addEventListener("beforeinstallprompt", e => {
+    e.preventDefault();
+    prompt = e;
+    btn.hidden = false;
+  });
+  btn.onclick = async () => {
+    if (!prompt) return;
+    prompt.prompt();
+    await prompt.userChoice;
+    prompt = null;
+    btn.hidden = true;
+  };
+  addEventListener("appinstalled", () => {
+    btn.hidden = true;
+    toast("已安装,以后从桌面或开始菜单打开「翻页时钟」");
+  });
+}
+</script>
+</body>
+</html>
